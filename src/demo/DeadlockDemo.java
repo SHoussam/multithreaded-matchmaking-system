@@ -1,3 +1,5 @@
+package demo;
+
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
@@ -13,10 +15,10 @@ import java.lang.management.ThreadMXBean;
  *          => no cycle possible, clean completion.
  *
  * Standalone (no other project class). Run:
- *   javac DeadlockDemo.java
- *   java DeadlockDemo            (runs both modes)
- *   java DeadlockDemo broken     (only broken)
- *   java DeadlockDemo fixed      (only fixed)
+ *   javac --release 17 -d out src/demo/DeadlockDemo.java
+ *   java -cp out demo.DeadlockDemo            (runs both modes)
+ *   java -cp out demo.DeadlockDemo broken     (only broken)
+ *   java -cp out demo.DeadlockDemo fixed      (only fixed)
  * Exit code: 0 if broken deadlock was detected AND fixed mode was clean, 1 otherwise.
  */
 public class DeadlockDemo {
