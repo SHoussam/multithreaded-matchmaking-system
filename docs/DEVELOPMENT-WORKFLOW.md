@@ -72,9 +72,11 @@ approve your changes before they become permanent.
                                               this is the ID
    ```
 
-   You can also open **Share → Copy task link** and grab it from there.
+   You can also hover the small copy icon next to the **Task** pill at the top of the
+   ticket — the tooltip reads **Copy ID 123m57fa7af** — then click it. Opening
+   **Share → Copy task link** works too.
 
-![ClickUp ticket with its ID visible in the URL and status set to IN PROGRESS](images/01-clickup-ticket.png)
+![ClickUp ticket with the Copy ID tooltip showing 123m57fa7af and status set to IN PROGRESS](images/01-clickup-ticket.png)
 
 *The ticket above — `123m57fa7af` — is the one used as the live example throughout this
 document. Notice the **IN PROGRESS** status: always flip the ticket before you start coding.*
