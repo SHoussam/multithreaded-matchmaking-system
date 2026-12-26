@@ -39,6 +39,10 @@ ClickUp ticket          Git branch                Pull Request              main
 work freely without breaking anyone, and the Pull Request (PR) lets your teammates see and
 approve your changes before they become permanent.
 
+Everything happens in this repository on GitHub:
+
+![The repository home page on GitHub](images/02-repo-home.png)
+
 ---
 
 ## 2. Glossary — the keywords, explained
