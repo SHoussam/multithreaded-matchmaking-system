@@ -7,6 +7,7 @@ import model.Role;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -20,22 +21,32 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 
 /**
- * Single thread-safe owner of mutable matchmaking queue state.
+ * Thread-safe matchmaking queue aligned with README v2.0 (Sections 4.3, 7.1, Ticket #6).
  * <p>
- * All reads and mutations of {@code activeByPlayerId}, {@code queuedRequests},
- * {@link Player#setStatus(PlayerStatus)}, {@code stateVersion}, and {@code shutdown}
- * are guarded by one {@link ReentrantLock} ({@code NFR-02}).
- * <p>
- * Heavy Stream selection runs outside the lock on immutable snapshots returned by
- * {@link #snapshot()} or {@link #snapshotWithVersion()} ({@code NFR-04}), and
- * candidate selection is committed via two-phase atomic reservation ({@code BR-08},
- * {@code NFR-03}). Matcher threads wait without busy-spinning using {@link Condition}
- * signals and wake cleanly on shutdown ({@code NFR-06}).
+ * Architecture and lock-ordering invariants:
+ * <ul>
+ *   <li>Five independently locked role queues ({@code roleQueues} / {@code roleLocks}),
+ *       one {@link ReentrantLock} per {@link Role}. Role locks are never nested.</li>
+ *   <li>One canonical {@link MatchRequest} per active player stored in {@code activeByPlayerId}
+ *       and referenced by both its primary and optional secondary role queues.</li>
+ *   <li>Per-player status, active request ID, and reservation ownership are guarded by the
+ *       canonical {@link Player} monitor. Multi-player operations acquire player monitors in
+ *       strict ascending {@code playerId} order to prevent circular wait.</li>
+ *   <li>No code acquires a player monitor while holding a role lock. Enqueue and cleanup
+ *       acquire the player monitor first and then acquire one role lock at a time.</li>
+ *   <li>A separate change-notification lock/condition ({@code changeLock} / {@code stateChanged})
+ *       tracks {@code changeVersion} and wakes waiting workers without busy-spinning and
+ *       without holding resource locks.</li>
+ * </ul>
  */
 public class MatchmakingQueue {
     /** Number of distinct players required to form a complete 5v5 match. */
@@ -43,8 +54,6 @@ public class MatchmakingQueue {
 
     /**
      * Deterministic arrival ordering for queued requests.
-     * Ensures O(log n) insertion/removal and exact position restoration when
-     * invited accepters are returned to the queue with their original {@code arrivalSeq}.
      */
     private static final Comparator<MatchRequest> ARRIVAL_ORDER = Comparator
             .comparingLong(MatchRequest::getArrivalSeq)
@@ -52,10 +61,8 @@ public class MatchmakingQueue {
             .thenComparing(MatchRequest::getRequestId);
 
     /**
-     * Immutable snapshot of currently {@code QUEUED} requests paired with the
-     * queue {@code version} observed under the same lock acquisition.
-     * Passing {@code version()} into {@link #awaitStateChange(long)} eliminates
-     * lost-wakeup races and avoids busy-spinning when queued players are incompatible.
+     * Immutable arrival-ordered snapshot of currently {@code QUEUED} unique requests
+     * paired with the {@code changeVersion} captured before scanning.
      */
     public record QueueSnapshot(List<MatchRequest> requests, long version) {
         public QueueSnapshot {
@@ -63,19 +70,38 @@ public class MatchmakingQueue {
         }
     }
 
-    private final ReentrantLock lock = new ReentrantLock();
-    private final Condition stateChanged = lock.newCondition();
+    /**
+     * Immutable per-role snapshot of currently {@code QUEUED} eligible requests
+     * paired with the {@code changeVersion} captured before scanning.
+     * Dual-role players appear in both eligible role lists with the same canonical request.
+     */
+    public record RoleQueueSnapshot(Map<Role, List<MatchRequest>> byRole, long version) {
+        public RoleQueueSnapshot {
+            Objects.requireNonNull(byRole, "byRole must not be null");
+            EnumMap<Role, List<MatchRequest>> copy = new EnumMap<>(Role.class);
+            for (Role role : Role.values()) {
+                List<MatchRequest> list = byRole.get(role);
+                copy.put(role, list == null ? List.of() : List.copyOf(list));
+            }
+            byRole = Collections.unmodifiableMap(copy);
+        }
+    }
 
-    /** Tracks all players holding an active request (QUEUED or INVITED). */
-    private final Map<String, MatchRequest> activeByPlayerId = new HashMap<>();
+    /** Active-request index covering QUEUED, RESERVED, and INVITED players. */
+    private final ConcurrentHashMap<String, MatchRequest> activeByPlayerId = new ConcurrentHashMap<>();
 
-    /** Tracks only currently QUEUED requests in deterministic arrival order. */
-    private final NavigableSet<MatchRequest> queuedRequests = new TreeSet<>(ARRIVAL_ORDER);
+    /** Five independently locked arrival-ordered role queues. */
+    private final EnumMap<Role, NavigableSet<MatchRequest>> roleQueues = new EnumMap<>(Role.class);
+    private final EnumMap<Role, ReentrantLock> roleLocks = new EnumMap<>(Role.class);
+
+    /** Separate change-notification monitor and version counter (never held with resource locks). */
+    private final ReentrantLock changeLock = new ReentrantLock();
+    private final Condition stateChanged = changeLock.newCondition();
+    private long changeVersion = 0L;
+    private volatile boolean shutdown = false;
 
     private final Clock clock;
-    private long nextArrivalSeq = 1L;
-    private long stateVersion = 0L;
-    private boolean shutdown = false;
+    private final AtomicLong nextArrivalSeq = new AtomicLong(1L);
 
     public MatchmakingQueue() {
         this(Clock.systemUTC());
@@ -83,14 +109,14 @@ public class MatchmakingQueue {
 
     public MatchmakingQueue(Clock clock) {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        for (Role role : Role.values()) {
+            roleQueues.put(role, new TreeSet<>(ARRIVAL_ORDER));
+            roleLocks.put(role, new ReentrantLock());
+        }
     }
 
     /**
      * Enqueues a player using the queue's clock timestamp.
-     *
-     * @param player player requesting a match
-     * @return the created {@link MatchRequest}, or {@link Optional#empty()} if rejected
-     *         (duplicate active request, non-eligible status, or queue shut down)
      */
     public Optional<MatchRequest> enqueue(Player player) {
         Objects.requireNonNull(player, "player must not be null");
@@ -98,17 +124,20 @@ public class MatchmakingQueue {
     }
 
     /**
-     * Enqueues a player with an explicit {@code enqueuedAt} timestamp (useful for
-     * deterministic waiting-time and dynamic-spread tests).
-     * Rejects duplicate active requests ({@code QUEUED} or {@code INVITED}),
-     * already-{@code MATCHED} players, and arrivals after shutdown ({@code BR-01}, {@code FR-04}).
+     * Enqueues a player with an explicit {@code enqueuedAt} timestamp.
+     * Registers one canonical {@link MatchRequest} in the player's primary and optional
+     * secondary role queues, rejecting duplicate active requests ({@code QUEUED},
+     * {@code RESERVED}, or {@code INVITED}), {@code MATCHED} players, and arrivals after shutdown.
      */
     public Optional<MatchRequest> enqueue(Player player, Instant enqueuedAt) {
         Objects.requireNonNull(player, "player must not be null");
         Objects.requireNonNull(enqueuedAt, "enqueuedAt must not be null");
+        if (shutdown) {
+            return Optional.empty();
+        }
 
-        lock.lock();
-        try {
+        MatchRequest created;
+        synchronized (player) {
             if (shutdown) {
                 return Optional.empty();
             }
@@ -121,391 +150,484 @@ public class MatchmakingQueue {
                 return Optional.empty();
             }
 
-            long seq = nextArrivalSeq++;
-            MatchRequest request = new MatchRequest("REQ-" + seq, player, seq, enqueuedAt);
-            player.setStatus(PlayerStatus.QUEUED);
-            activeByPlayerId.put(playerId, request);
-            queuedRequests.add(request);
-            notifyStateChangeLocked();
-            return Optional.of(request);
-        } finally {
-            lock.unlock();
+            long seq = nextArrivalSeq.getAndIncrement();
+            String requestId = "REQ-" + seq;
+            MatchRequest request = new MatchRequest(requestId, player, seq, enqueuedAt);
+
+            // Atomically claim the playerId in activeByPlayerId before mutating player status
+            // so two distinct Player instances with the same ID cannot both enqueue.
+            if (activeByPlayerId.putIfAbsent(playerId, request) != null) {
+                return Optional.empty();
+            }
+            if (!player.markQueued(requestId)) {
+                activeByPlayerId.remove(playerId, request);
+                return Optional.empty();
+            }
+            addToRoleQueues(request);
+            created = request;
         }
+
+        notifyStateChange();
+        return Optional.of(created);
     }
 
     /**
-     * Safely cancels a currently {@code QUEUED} player, removing them from the queue
-     * and marking their status {@code CANCELLED} ({@code FR-05}).
-     * Players who are not queued (including {@code INVITED} players) are left untouched.
-     *
-     * @param playerId ID of the player to cancel
-     * @return {@code true} if the player was {@code QUEUED} and has been cancelled
+     * Atomically cancels a {@code QUEUED} or pre-invite {@code RESERVED} player,
+     * marking them {@code CANCELLED} and removing their exact request references
+     * from both role queues ({@code FR-05}).
+     * {@code INVITED} players are left untouched.
      */
     public boolean cancel(String playerId) {
         if (playerId == null || playerId.isBlank()) {
             return false;
         }
+        MatchRequest current = activeByPlayerId.get(playerId);
+        if (current == null) {
+            return false;
+        }
 
-        lock.lock();
-        try {
-            MatchRequest current = activeByPlayerId.get(playerId);
-            if (current == null || current.getPlayer().getStatus() != PlayerStatus.QUEUED) {
+        Player player = current.getPlayer();
+        boolean cancelled;
+        synchronized (player) {
+            MatchRequest active = activeByPlayerId.get(playerId);
+            if (active == null || !active.equals(current)) {
                 return false;
             }
-            queuedRequests.remove(current);
-            activeByPlayerId.remove(playerId);
-            current.getPlayer().setStatus(PlayerStatus.CANCELLED);
-            notifyStateChangeLocked();
-            return true;
-        } finally {
-            lock.unlock();
+            if (!player.cancelBeforeInvite(active.getRequestId())) {
+                return false;
+            }
+            activeByPlayerId.remove(playerId, active);
+            removeFromRoleQueues(active);
+            cancelled = true;
         }
+
+        if (cancelled) {
+            notifyStateChange();
+        }
+        return cancelled;
     }
 
     /**
-     * Returns an immutable, arrival-ordered snapshot of currently {@code QUEUED}
-     * requests so Stream selection can run outside the lock ({@code NFR-02}, {@code NFR-04}).
+     * Returns an immutable, arrival-ordered snapshot of unique currently {@code QUEUED}
+     * requests so Stream selection can run outside all locks ({@code NFR-02}, {@code NFR-04}).
      */
     public List<MatchRequest> snapshot() {
-        lock.lock();
-        try {
-            return List.copyOf(queuedRequests);
-        } finally {
-            lock.unlock();
-        }
+        return snapshotWithVersion().requests();
     }
 
     /**
-     * Atomically captures both an immutable arrival-ordered snapshot of {@code QUEUED}
-     * requests and the current {@code stateVersion} under one lock acquisition.
+     * Captures {@code changeVersion} before scanning each role queue individually under
+     * its own role lock, then filters eligible {@code QUEUED} requests outside role locks.
      */
     public QueueSnapshot snapshotWithVersion() {
-        lock.lock();
-        try {
-            return new QueueSnapshot(List.copyOf(queuedRequests), stateVersion);
-        } finally {
-            lock.unlock();
+        RoleQueueSnapshot byRoleSnap = snapshotByRoleWithVersion();
+        NavigableSet<MatchRequest> unique = new TreeSet<>(ARRIVAL_ORDER);
+        Set<String> seenPlayerIds = new HashSet<>();
+        for (Role role : Role.values()) {
+            for (MatchRequest req : byRoleSnap.byRole().get(role)) {
+                if (seenPlayerIds.add(req.getPlayerId())) {
+                    unique.add(req);
+                }
+            }
         }
+        return new QueueSnapshot(new ArrayList<>(unique), byRoleSnap.version());
     }
 
     /**
-     * Atomically validates and reserves all 10 selected players as {@code INVITED}
-     * ({@code BR-08}, {@code NFR-03}).
-     * <p>
-     * All 10 players must be distinct, currently active with the exact same
-     * {@link MatchRequest}, and in {@code QUEUED} state. If even one candidate fails
-     * validation, the reservation aborts completely with zero state changes.
-     *
-     * @param selected10 list of 10 candidate requests chosen outside the lock
-     * @return {@code true} if all 10 were reserved atomically; {@code false} otherwise
+     * Returns an immutable per-role snapshot of currently {@code QUEUED} requests.
+     * Dual-role players appear in both eligible role lists with the same canonical request.
      */
-    public boolean reserveAtomically(List<MatchRequest> selected10) {
+    public Map<Role, List<MatchRequest>> snapshotByRole() {
+        return snapshotByRoleWithVersion().byRole();
+    }
+
+    /**
+     * Captures {@code changeVersion} before scanning each role queue under its own lock
+     * one at a time, then validates eligibility against each canonical player outside role locks.
+     */
+    public RoleQueueSnapshot snapshotByRoleWithVersion() {
+        long version = getStateVersion();
+        EnumMap<Role, List<MatchRequest>> rawCopy = new EnumMap<>(Role.class);
+        for (Role role : Role.values()) {
+            ReentrantLock roleLock = roleLocks.get(role);
+            roleLock.lock();
+            try {
+                rawCopy.put(role, List.copyOf(roleQueues.get(role)));
+            } finally {
+                roleLock.unlock();
+            }
+        }
+
+        // Validate eligibility outside all role locks (never acquire a player monitor under a role lock).
+        EnumMap<Role, List<MatchRequest>> eligibleByRole = new EnumMap<>(Role.class);
+        for (Role role : Role.values()) {
+            List<MatchRequest> eligible = new ArrayList<>();
+            for (MatchRequest req : rawCopy.get(role)) {
+                if (isCurrentlyQueued(req)) {
+                    eligible.add(req);
+                }
+            }
+            eligibleByRole.put(role, Collections.unmodifiableList(eligible));
+        }
+        return new RoleQueueSnapshot(eligibleByRole, version);
+    }
+
+    /**
+     * Atomically validates and reserves all 10 selected players as {@code RESERVED}
+     * owned by {@code attemptId}, acquiring player monitors in ascending {@code playerId}
+     * order ({@code BR-08}, {@code NFR-03}, Section 7.1).
+     */
+    public boolean reserveAtomically(List<MatchRequest> selected10, String attemptId) {
         Objects.requireNonNull(selected10, "selected10 must not be null");
-        return reserveInternal(selected10, MATCH_SIZE, MATCH_SIZE, PlayerStatus.INVITED);
+        validateAttemptId(attemptId);
+        return reserveInternal(selected10, MATCH_SIZE, MATCH_SIZE, attemptId, false);
+    }
+
+    /**
+     * Atomically validates and reserves 1 to 9 replacement players as {@code RESERVED}
+     * owned by {@code attemptId} ({@code T-13}).
+     */
+    public boolean reserveReplacementsAtomically(List<MatchRequest> replacements, String attemptId) {
+        Objects.requireNonNull(replacements, "replacements must not be null");
+        validateAttemptId(attemptId);
+        return reserveInternal(replacements, 1, MATCH_SIZE - 1, attemptId, false);
     }
 
     /**
      * Atomically validates and transitions 10 selected {@code QUEUED} players directly
-     * to {@code MATCHED} (for baseline runs with match acceptance disabled).
+     * to {@code MATCHED} (baseline mode with match acceptance disabled).
      */
-    public boolean reserveAndMatchAtomically(List<MatchRequest> selected10) {
+    public boolean reserveAndMatchAtomically(List<MatchRequest> selected10, String attemptId) {
         Objects.requireNonNull(selected10, "selected10 must not be null");
-        return reserveInternal(selected10, MATCH_SIZE, MATCH_SIZE, PlayerStatus.MATCHED);
-    }
-
-    /**
-     * Atomically validates and reserves 1 to 9 replacement players as {@code INVITED}
-     * when replacing decliners during match acceptance ({@code T-13}).
-     */
-    public boolean reserveReplacementsAtomically(List<MatchRequest> replacements) {
-        Objects.requireNonNull(replacements, "replacements must not be null");
-        return reserveInternal(replacements, 1, MATCH_SIZE - 1, PlayerStatus.INVITED);
+        validateAttemptId(attemptId);
+        return reserveInternal(selected10, MATCH_SIZE, MATCH_SIZE, attemptId, true);
     }
 
     private boolean reserveInternal(
             List<MatchRequest> selected,
             int minSize,
             int maxSize,
-            PlayerStatus targetStatus) {
-        lock.lock();
-        try {
+            String attemptId,
+            boolean directMatch) {
+        if (shutdown) {
+            return false;
+        }
+        int count = selected.size();
+        if (count < minSize || count > maxSize) {
+            return false;
+        }
+
+        List<MatchRequest> ordered = validateAndSortDistinct(selected);
+        if (ordered == null) {
+            return false;
+        }
+
+        boolean committed = withOrderedPlayerLocks(ordered, () -> {
             if (shutdown) {
                 return false;
             }
-            int count = selected.size();
-            if (count < minSize || count > maxSize) {
-                return false;
-            }
-
-            // Phase 1: Revalidate every candidate without mutating any state.
-            Set<String> seenPlayerIds = new HashSet<>(count * 2);
-            for (MatchRequest req : selected) {
-                if (req == null) {
-                    return false;
-                }
-                String playerId = req.getPlayerId();
-                if (!seenPlayerIds.add(playerId)) {
-                    return false;
-                }
-                MatchRequest active = activeByPlayerId.get(playerId);
+            // Phase 1: Validate every candidate without mutating any state.
+            for (MatchRequest req : ordered) {
+                MatchRequest active = activeByPlayerId.get(req.getPlayerId());
                 if (active == null || !active.equals(req)) {
                     return false;
                 }
-                if (active.getPlayer().getStatus() != PlayerStatus.QUEUED) {
-                    return false;
-                }
-                if (!queuedRequests.contains(active)) {
+                if (!req.getPlayer().isReservable(req.getRequestId())) {
                     return false;
                 }
             }
-
             // Phase 2: Commit all reservations atomically.
-            for (MatchRequest req : selected) {
-                MatchRequest active = activeByPlayerId.get(req.getPlayerId());
-                queuedRequests.remove(active);
-                active.getPlayer().setStatus(targetStatus);
-                if (targetStatus == PlayerStatus.MATCHED) {
-                    activeByPlayerId.remove(active.getPlayerId());
+            for (MatchRequest req : ordered) {
+                if (!req.getPlayer().tryReserve(req.getRequestId(), attemptId)) {
+                    throw new IllegalStateException("Validated player failed tryReserve: " + req.getPlayerId());
+                }
+                if (directMatch) {
+                    req.getPlayer().markMatched(req.getRequestId(), attemptId);
+                    activeByPlayerId.remove(req.getPlayerId(), req);
+                    removeFromRoleQueues(req);
                 }
             }
-            notifyStateChangeLocked();
             return true;
-        } finally {
-            lock.unlock();
+        });
+
+        if (committed) {
+            notifyStateChange();
         }
+        return committed;
+    }
+
+    /**
+     * Atomically revalidates ownership of a {@code RESERVED} group and transitions all
+     * members to {@code INVITED} before sending invitations (Section 7.1 step 4).
+     * If any member was cancelled or is no longer owned by {@code attemptId}, zero
+     * players are transitioned to {@code INVITED}.
+     */
+    public boolean markInvited(List<MatchRequest> reservedGroup, String attemptId) {
+        Objects.requireNonNull(reservedGroup, "reservedGroup must not be null");
+        validateAttemptId(attemptId);
+        if (reservedGroup.isEmpty()) {
+            return false;
+        }
+
+        List<MatchRequest> ordered = validateAndSortDistinct(reservedGroup);
+        if (ordered == null) {
+            return false;
+        }
+
+        boolean committed = withOrderedPlayerLocks(ordered, () -> {
+            for (MatchRequest req : ordered) {
+                MatchRequest active = activeByPlayerId.get(req.getPlayerId());
+                if (active == null || !active.equals(req)) {
+                    return false;
+                }
+                if (!req.getPlayer().isOwnedBy(req.getRequestId(), attemptId, PlayerStatus.RESERVED)) {
+                    return false;
+                }
+            }
+            for (MatchRequest req : ordered) {
+                req.getPlayer().markInvited(req.getRequestId(), attemptId);
+            }
+            return true;
+        });
+
+        if (committed) {
+            notifyStateChange();
+        }
+        return committed;
+    }
+
+    /**
+     * Owner-checked rollback of {@code RESERVED} players back to {@code QUEUED},
+     * preserving their original {@code arrivalSeq} and {@code enqueuedAt}.
+     *
+     * @return number of players released back to {@code QUEUED}
+     */
+    public int releaseReservations(Collection<MatchRequest> candidates, String attemptId) {
+        Objects.requireNonNull(candidates, "candidates must not be null");
+        validateAttemptId(attemptId);
+        List<MatchRequest> ordered = deduplicateAndSort(candidates);
+        if (ordered.isEmpty()) {
+            return 0;
+        }
+
+        int released = withOrderedPlayerLocksInt(ordered, () -> {
+            int count = 0;
+            for (MatchRequest req : ordered) {
+                MatchRequest active = activeByPlayerId.get(req.getPlayerId());
+                if (active != null
+                        && active.equals(req)
+                        && req.getPlayer().releaseReservation(req.getRequestId(), attemptId)) {
+                    count++;
+                }
+            }
+            return count;
+        });
+
+        if (released > 0) {
+            notifyStateChange();
+        }
+        return released;
     }
 
     /**
      * Atomically finalizes a match after all 10 {@code INVITED} players accept,
-     * transitioning all 10 to {@code MATCHED} and releasing them from {@code activeByPlayerId}.
-     *
-     * @return {@code true} if all 10 were valid {@code INVITED} requests and transitioned
+     * transitioning all 10 to {@code MATCHED} and cleaning up their exact references
+     * from {@code activeByPlayerId} and both role queues.
      */
-    public boolean confirmMatch(List<MatchRequest> invited10) {
+    public boolean confirmMatch(List<MatchRequest> invited10, String attemptId) {
         Objects.requireNonNull(invited10, "invited10 must not be null");
+        validateAttemptId(attemptId);
+        if (invited10.size() != MATCH_SIZE) {
+            return false;
+        }
 
-        lock.lock();
-        try {
-            if (invited10.size() != MATCH_SIZE) {
-                return false;
-            }
+        List<MatchRequest> ordered = validateAndSortDistinct(invited10);
+        if (ordered == null) {
+            return false;
+        }
 
-            Set<String> seenPlayerIds = new HashSet<>(MATCH_SIZE * 2);
-            for (MatchRequest req : invited10) {
-                if (req == null) {
-                    return false;
-                }
-                String playerId = req.getPlayerId();
-                if (!seenPlayerIds.add(playerId)) {
-                    return false;
-                }
-                MatchRequest active = activeByPlayerId.get(playerId);
+        boolean committed = withOrderedPlayerLocks(ordered, () -> {
+            for (MatchRequest req : ordered) {
+                MatchRequest active = activeByPlayerId.get(req.getPlayerId());
                 if (active == null || !active.equals(req)) {
                     return false;
                 }
-                if (active.getPlayer().getStatus() != PlayerStatus.INVITED) {
+                if (!req.getPlayer().isOwnedBy(req.getRequestId(), attemptId, PlayerStatus.INVITED)) {
                     return false;
                 }
             }
-
-            for (MatchRequest req : invited10) {
-                MatchRequest active = activeByPlayerId.remove(req.getPlayerId());
-                active.getPlayer().setStatus(PlayerStatus.MATCHED);
+            for (MatchRequest req : ordered) {
+                req.getPlayer().markMatched(req.getRequestId(), attemptId);
+                activeByPlayerId.remove(req.getPlayerId(), req);
+                removeFromRoleQueues(req);
             }
-            notifyStateChangeLocked();
             return true;
-        } finally {
-            lock.unlock();
+        });
+
+        if (committed) {
+            notifyStateChange();
         }
+        return committed;
     }
 
     /**
-     * Marks declined or timed-out {@code INVITED} players as {@code CANCELLED} and removes
-     * them from {@code activeByPlayerId}.
-     *
-     * @return number of players transitioned from {@code INVITED} to {@code CANCELLED}
+     * Marks declined or timed-out {@code INVITED} players owned by {@code attemptId}
+     * as {@code CANCELLED} and removes their exact references from the active index
+     * and role queues.
      */
-    public int markDeclined(Collection<MatchRequest> decliners) {
+    public int markDeclined(Collection<MatchRequest> decliners, String attemptId) {
         Objects.requireNonNull(decliners, "decliners must not be null");
-
-        lock.lock();
-        try {
-            int transitioned = 0;
-            for (MatchRequest req : decliners) {
-                if (req == null) {
-                    continue;
-                }
-                String playerId = req.getPlayerId();
-                MatchRequest active = activeByPlayerId.get(playerId);
-                if (active != null
-                        && active.equals(req)
-                        && active.getPlayer().getStatus() == PlayerStatus.INVITED) {
-                    active.getPlayer().setStatus(PlayerStatus.CANCELLED);
-                    activeByPlayerId.remove(playerId);
-                    transitioned++;
-                }
-            }
-            if (transitioned > 0) {
-                notifyStateChangeLocked();
-            }
-            return transitioned;
-        } finally {
-            lock.unlock();
+        validateAttemptId(attemptId);
+        List<MatchRequest> ordered = deduplicateAndSort(decliners);
+        if (ordered.isEmpty()) {
+            return 0;
         }
-    }
 
-    /**
-     * Returns {@code INVITED} accepters back to {@code QUEUED} while preserving their
-     * exact original {@link MatchRequest} ({@code arrivalSeq} and {@code enqueuedAt})
-     * so they keep wait priority ({@code NFR-07}, {@code T-13}).
-     *
-     * @return number of players transitioned from {@code INVITED} back to {@code QUEUED}
-     */
-    public int requeueInvited(Collection<MatchRequest> accepters) {
-        Objects.requireNonNull(accepters, "accepters must not be null");
-
-        lock.lock();
-        try {
-            int requeued = 0;
-            for (MatchRequest req : accepters) {
-                if (req == null) {
-                    continue;
-                }
+        int transitioned = withOrderedPlayerLocksInt(ordered, () -> {
+            int count = 0;
+            for (MatchRequest req : ordered) {
                 MatchRequest active = activeByPlayerId.get(req.getPlayerId());
                 if (active != null
                         && active.equals(req)
-                        && active.getPlayer().getStatus() == PlayerStatus.INVITED) {
-                    active.getPlayer().setStatus(PlayerStatus.QUEUED);
-                    queuedRequests.add(active);
-                    requeued++;
+                        && req.getPlayer().markDeclined(req.getRequestId(), attemptId)) {
+                    activeByPlayerId.remove(req.getPlayerId(), req);
+                    removeFromRoleQueues(req);
+                    count++;
                 }
             }
-            if (requeued > 0) {
-                notifyStateChangeLocked();
-            }
-            return requeued;
-        } finally {
-            lock.unlock();
+            return count;
+        });
+
+        if (transitioned > 0) {
+            notifyStateChange();
         }
+        return transitioned;
+    }
+
+    /**
+     * Returns {@code INVITED} accepters owned by {@code attemptId} back to {@code QUEUED}
+     * while preserving their exact original {@link MatchRequest} ({@code arrivalSeq} and
+     * {@code enqueuedAt}) so they keep wait priority ({@code NFR-07}, {@code T-13}).
+     */
+    public int requeueInvited(Collection<MatchRequest> accepters, String attemptId) {
+        Objects.requireNonNull(accepters, "accepters must not be null");
+        validateAttemptId(attemptId);
+        List<MatchRequest> ordered = deduplicateAndSort(accepters);
+        if (ordered.isEmpty()) {
+            return 0;
+        }
+
+        int requeued = withOrderedPlayerLocksInt(ordered, () -> {
+            int count = 0;
+            for (MatchRequest req : ordered) {
+                MatchRequest active = activeByPlayerId.get(req.getPlayerId());
+                if (active != null
+                        && active.equals(req)
+                        && req.getPlayer().requeueFromInvited(req.getRequestId(), attemptId)) {
+                    count++;
+                }
+            }
+            return count;
+        });
+
+        if (requeued > 0) {
+            notifyStateChange();
+        }
+        return requeued;
     }
 
     /**
      * Blocks without busy-waiting until queue state changes beyond {@code lastSeenVersion}
      * or {@link #shutdown()} is called ({@code NFR-06}).
-     *
-     * @return {@code true} if the queue is still active; {@code false} if shut down
      */
     public boolean awaitStateChange(long lastSeenVersion) throws InterruptedException {
-        lock.lock();
+        changeLock.lock();
         try {
-            while (!shutdown && stateVersion == lastSeenVersion) {
+            while (!shutdown && changeVersion == lastSeenVersion) {
                 stateChanged.await();
             }
             return !shutdown;
         } finally {
-            lock.unlock();
+            changeLock.unlock();
         }
     }
 
     /**
      * Blocks without busy-waiting until queue state changes beyond {@code lastSeenVersion},
-     * {@link #shutdown()} is called, or {@code timeoutMillis} elapses (e.g., for dynamic
-     * MMR spread widening ticks).
-     *
-     * @return {@code true} if the queue is still active; {@code false} if shut down
+     * {@link #shutdown()} is called, or {@code timeoutMillis} elapses.
      */
     public boolean awaitStateChange(long lastSeenVersion, long timeoutMillis) throws InterruptedException {
         if (timeoutMillis < 0) {
             throw new IllegalArgumentException("timeoutMillis must be >= 0: " + timeoutMillis);
         }
-
-        lock.lock();
+        changeLock.lock();
         try {
             if (timeoutMillis == 0L) {
                 return !shutdown;
             }
             long remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
-            while (!shutdown && stateVersion == lastSeenVersion && remainingNanos > 0L) {
+            while (!shutdown && changeVersion == lastSeenVersion && remainingNanos > 0L) {
                 remainingNanos = stateChanged.awaitNanos(remainingNanos);
             }
             return !shutdown;
         } finally {
-            lock.unlock();
+            changeLock.unlock();
         }
     }
 
     /**
-     * Blocks without busy-waiting until at least {@code minQueuedPlayers} are {@code QUEUED}
-     * or {@link #shutdown()} is called.
-     * <p>
-     * Note: Matcher loops should prefer {@link #snapshotWithVersion()} paired with
-     * {@link #awaitStateChange(long, long)} so they do not spin when {@code size() >= 10}
-     * but queued players are role- or MMR-incompatible.
-     *
-     * @return {@code true} if the queue is still active; {@code false} if shut down
+     * Blocks without busy-waiting until at least {@code minQueuedPlayers} unique players
+     * are {@code QUEUED} or {@link #shutdown()} is called.
      */
     public boolean awaitAtLeast(int minQueuedPlayers) throws InterruptedException {
         if (minQueuedPlayers < 0) {
             throw new IllegalArgumentException("minQueuedPlayers must be >= 0: " + minQueuedPlayers);
         }
-
-        lock.lock();
-        try {
-            while (!shutdown && queuedRequests.size() < minQueuedPlayers) {
-                stateChanged.await();
+        while (!shutdown) {
+            long version = getStateVersion();
+            if (size() >= minQueuedPlayers) {
+                return !shutdown;
             }
-            return !shutdown;
-        } finally {
-            lock.unlock();
+            if (!awaitStateChange(version)) {
+                return false;
+            }
         }
+        return false;
     }
 
-    /**
-     * Explicitly wakes all waiting matcher threads (for example, on an external timer tick).
-     */
+    /** Explicitly wakes all waiting matcher threads (e.g., on a tolerance timer tick). */
     public void signalWakeup() {
-        lock.lock();
-        try {
-            notifyStateChangeLocked();
-        } finally {
-            lock.unlock();
-        }
+        notifyStateChange();
     }
 
-    /**
-     * Marks the queue as shut down and wakes all waiting threads cleanly ({@code NFR-06}).
-     * Idempotent when called multiple times.
-     */
+    /** Marks the queue as shut down and wakes all waiting threads cleanly ({@code NFR-06}). */
     public void shutdown() {
-        lock.lock();
+        changeLock.lock();
         try {
             if (!shutdown) {
                 shutdown = true;
-                notifyStateChangeLocked();
+                changeVersion++;
+                stateChanged.signalAll();
             }
         } finally {
-            lock.unlock();
+            changeLock.unlock();
         }
     }
 
-    /** Returns the number of currently {@code QUEUED} requests. */
+    /** Returns the number of unique currently {@code QUEUED} players (dual-role counted once). */
     public int size() {
-        lock.lock();
-        try {
-            return queuedRequests.size();
-        } finally {
-            lock.unlock();
+        int count = 0;
+        for (MatchRequest req : activeByPlayerId.values()) {
+            if (isCurrentlyQueued(req)) {
+                count++;
+            }
         }
+        return count;
     }
 
-    /** Returns the number of active requests ({@code QUEUED} + {@code INVITED}). */
+    /** Returns the number of unique active players ({@code QUEUED} + {@code RESERVED} + {@code INVITED}). */
     public int activeCount() {
-        lock.lock();
-        try {
-            return activeByPlayerId.size();
-        } finally {
-            lock.unlock();
-        }
+        return activeByPlayerId.size();
     }
 
     /** Returns {@code true} if no players are currently {@code QUEUED}. */
@@ -515,69 +637,148 @@ public class MatchmakingQueue {
 
     /** Returns {@code true} if {@link #shutdown()} has been invoked. */
     public boolean isShutdown() {
-        lock.lock();
-        try {
-            return shutdown;
-        } finally {
-            lock.unlock();
-        }
+        return shutdown;
     }
 
-    /** Returns the current monotonic state version counter. */
+    /** Returns the current monotonic change version counter. */
     public long getStateVersion() {
-        lock.lock();
+        changeLock.lock();
         try {
-            return stateVersion;
+            return changeVersion;
         } finally {
-            lock.unlock();
+            changeLock.unlock();
         }
     }
 
-    /** Returns {@code true} if {@code playerId} currently has an active ({@code QUEUED} or {@code INVITED}) request. */
+    /** Returns {@code true} if {@code playerId} currently has an active request. */
     public boolean hasActiveRequest(String playerId) {
-        if (playerId == null) {
-            return false;
-        }
-        lock.lock();
-        try {
-            return activeByPlayerId.containsKey(playerId);
-        } finally {
-            lock.unlock();
-        }
+        return playerId != null && activeByPlayerId.containsKey(playerId);
     }
 
-    /** Returns the active ({@code QUEUED} or {@code INVITED}) request for {@code playerId}, if any. */
+    /** Returns the active request for {@code playerId}, if any. */
     public Optional<MatchRequest> getActiveRequest(String playerId) {
         if (playerId == null) {
             return Optional.empty();
         }
-        lock.lock();
-        try {
-            return Optional.ofNullable(activeByPlayerId.get(playerId));
-        } finally {
-            lock.unlock();
-        }
+        return Optional.ofNullable(activeByPlayerId.get(playerId));
     }
 
-    /** Returns an unmodifiable count of currently {@code QUEUED} players for each {@link Role}. */
+    /**
+     * Returns an unmodifiable count of currently {@code QUEUED} eligible candidates per {@link Role}.
+     * A dual-role player contributes 1 to each of its two eligible roles (at most once per role).
+     */
     public Map<Role, Long> roleCounts() {
-        lock.lock();
-        try {
-            EnumMap<Role, Long> counts = new EnumMap<>(Role.class);
-            for (Role role : Role.values()) {
-                counts.put(role, 0L);
+        Map<Role, List<MatchRequest>> byRole = snapshotByRole();
+        EnumMap<Role, Long> counts = new EnumMap<>(Role.class);
+        for (Role role : Role.values()) {
+            counts.put(role, (long) byRole.get(role).size());
+        }
+        return Collections.unmodifiableMap(counts);
+    }
+
+    private void addToRoleQueues(MatchRequest request) {
+        for (Role role : request.getEligibleRoles()) {
+            ReentrantLock roleLock = roleLocks.get(role);
+            roleLock.lock();
+            try {
+                roleQueues.get(role).add(request);
+            } finally {
+                roleLock.unlock();
             }
-            for (MatchRequest req : queuedRequests) {
-                counts.merge(req.getRole(), 1L, Long::sum);
-            }
-            return Collections.unmodifiableMap(counts);
-        } finally {
-            lock.unlock();
         }
     }
 
-    private void notifyStateChangeLocked() {
-        stateVersion++;
-        stateChanged.signalAll();
+    private void removeFromRoleQueues(MatchRequest request) {
+        for (Role role : request.getEligibleRoles()) {
+            ReentrantLock roleLock = roleLocks.get(role);
+            roleLock.lock();
+            try {
+                roleQueues.get(role).remove(request);
+            } finally {
+                roleLock.unlock();
+            }
+        }
+    }
+
+    private boolean isCurrentlyQueued(MatchRequest req) {
+        MatchRequest active = activeByPlayerId.get(req.getPlayerId());
+        return active != null
+                && active.equals(req)
+                && req.getPlayer().isReservable(req.getRequestId());
+    }
+
+    private void notifyStateChange() {
+        changeLock.lock();
+        try {
+            changeVersion++;
+            stateChanged.signalAll();
+        } finally {
+            changeLock.unlock();
+        }
+    }
+
+    private static void validateAttemptId(String attemptId) {
+        if (attemptId == null || attemptId.isBlank()) {
+            throw new IllegalArgumentException("attemptId must not be blank");
+        }
+    }
+
+    /**
+     * Validates that all entries are non-null with distinct player IDs and returns a copy
+     * sorted in ascending {@code playerId} order for deadlock-free monitor acquisition.
+     */
+    private static List<MatchRequest> validateAndSortDistinct(List<MatchRequest> requests) {
+        Set<String> seenIds = new HashSet<>(requests.size() * 2);
+        List<MatchRequest> sorted = new ArrayList<>(requests.size());
+        for (MatchRequest req : requests) {
+            if (req == null || !seenIds.add(req.getPlayerId())) {
+                return null;
+            }
+            sorted.add(req);
+        }
+        sorted.sort(Comparator.comparing(MatchRequest::getPlayerId));
+        return sorted;
+    }
+
+    /**
+     * Deduplicates non-null entries by {@code playerId} and sorts them in ascending
+     * {@code playerId} order for deadlock-free monitor acquisition.
+     */
+    private static List<MatchRequest> deduplicateAndSort(Collection<MatchRequest> requests) {
+        Map<String, MatchRequest> uniqueById = new HashMap<>();
+        for (MatchRequest req : requests) {
+            if (req != null) {
+                uniqueById.putIfAbsent(req.getPlayerId(), req);
+            }
+        }
+        List<MatchRequest> sorted = new ArrayList<>(uniqueById.values());
+        sorted.sort(Comparator.comparing(MatchRequest::getPlayerId));
+        return sorted;
+    }
+
+    private static boolean withOrderedPlayerLocks(List<MatchRequest> ordered, BooleanSupplier action) {
+        return lockRecursiveBoolean(ordered, 0, action);
+    }
+
+    private static boolean lockRecursiveBoolean(List<MatchRequest> ordered, int index, BooleanSupplier action) {
+        if (index == ordered.size()) {
+            return action.getAsBoolean();
+        }
+        synchronized (ordered.get(index).getPlayer()) {
+            return lockRecursiveBoolean(ordered, index + 1, action);
+        }
+    }
+
+    private static int withOrderedPlayerLocksInt(List<MatchRequest> ordered, IntSupplier action) {
+        return lockRecursiveInt(ordered, 0, action);
+    }
+
+    private static int lockRecursiveInt(List<MatchRequest> ordered, int index, IntSupplier action) {
+        if (index == ordered.size()) {
+            return action.getAsInt();
+        }
+        synchronized (ordered.get(index).getPlayer()) {
+            return lockRecursiveInt(ordered, index + 1, action);
+        }
     }
 }
