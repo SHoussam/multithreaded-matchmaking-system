@@ -1,0 +1,18 @@
+package stats;
+
+public enum EventType {
+    JOIN,
+    CANCEL,
+    RESERVATION_SUCCESS,
+    RESERVATION_FAILED,
+    INVITE_SENT,
+    ACCEPT,
+    DECLINE,
+    INVITE_TIMEOUT,
+    REPLACE,
+    REPLACEMENT_FAILED,
+    REQUEUED,
+    MMR_RANGE_EXPANDED,
+    MATCH_CREATED,
+    SHUTDOWN
+}
