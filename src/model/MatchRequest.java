@@ -2,15 +2,20 @@ package model;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
- * Represents a single matchmaking request submitted by a player.
- * Carries a monotonic {@code arrivalSeq} for deterministic FIFO tie-breaking.
+ * Represents a single canonical matchmaking request submitted by a player.
+ * Carries a monotonic {@code arrivalSeq} for deterministic FIFO tie-breaking
+ * and fixes the player's primary/secondary role preferences for the request's lifetime.
  */
 public final class MatchRequest {
     private final String requestId;
     private final Player player;
+    private final Role primaryRole;
+    private final Role secondaryRole;
     private final long arrivalSeq;
     private final Instant enqueuedAt;
 
@@ -23,6 +28,8 @@ public final class MatchRequest {
         }
         this.requestId = requestId;
         this.player = Objects.requireNonNull(player, "Player must not be null");
+        this.primaryRole = player.getPrimaryRole();
+        this.secondaryRole = player.getSecondaryRole().orElse(null);
         this.arrivalSeq = arrivalSeq;
         this.enqueuedAt = Objects.requireNonNull(enqueuedAt, "enqueuedAt must not be null");
     }
@@ -39,8 +46,27 @@ public final class MatchRequest {
         return player.getId();
     }
 
+    public Role getPrimaryRole() {
+        return primaryRole;
+    }
+
+    public Optional<Role> getSecondaryRole() {
+        return Optional.ofNullable(secondaryRole);
+    }
+
+    /** Returns the primary role (compatibility alias). */
     public Role getRole() {
-        return player.getPreferredRole();
+        return primaryRole;
+    }
+
+    /** Returns an immutable list of distinct eligible roles for this request (primary first). */
+    public List<Role> getEligibleRoles() {
+        return secondaryRole == null ? List.of(primaryRole) : List.of(primaryRole, secondaryRole);
+    }
+
+    /** Returns {@code true} if {@code role} matches this request's primary or secondary role. */
+    public boolean supportsRole(Role role) {
+        return role != null && (role == primaryRole || role == secondaryRole);
     }
 
     public int getMmr() {
@@ -78,7 +104,7 @@ public final class MatchRequest {
 
     @Override
     public String toString() {
-        return String.format("MatchRequest{id='%s', player='%s', role=%s, mmr=%d, seq=%d}",
-                requestId, player.getId(), getRole(), getMmr(), arrivalSeq);
+        return String.format("MatchRequest{id='%s', player='%s', primary=%s, secondary=%s, mmr=%d, seq=%d}",
+                requestId, player.getId(), primaryRole, secondaryRole, getMmr(), arrivalSeq);
     }
 }
